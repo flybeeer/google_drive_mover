@@ -1,0 +1,10 @@
+credentials.json
+token.pickle
+client_secret_*.json
+__pycache__/
+*.pyc
+.DS_Store
+.env
+venv/
+.idea/
+.vscode/
