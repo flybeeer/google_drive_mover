@@ -29,8 +29,13 @@ def get_service():
     # If there are no (valid) credentials available, let the user log in.
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-        else:
+            try:
+                creds.refresh(Request())
+            except Exception as e:
+                print(f"Failed to refresh credentials: {e}")
+                creds = None
+                
+        if not creds or not creds.valid:
             if not os.path.exists('credentials.json'):
                 print("Error: credentials.json not found.")
                 print("Please enable the Drive API and download credentials.json to this directory.")
@@ -40,6 +45,7 @@ def get_service():
             flow = InstalledAppFlow.from_client_secrets_file(
                 'credentials.json', SCOPES)
             creds = flow.run_local_server(port=0)
+            
         # Save the credentials for the next run
         with open('token.pickle', 'wb') as token:
             pickle.dump(creds, token)
@@ -80,12 +86,23 @@ def calculate_md5(file_path):
 
 def get_existing_file(service, name, parent_id=None):
     """Checks if a file exists on Drive and returns its metadata."""
-    query = f"name = '{name}' and trashed = false"
+    query = f"name = '{name}' and trashed = false and mimeType != 'application/vnd.google-apps.folder'"
     if parent_id:
         query += f" and '{parent_id}' in parents"
     
     results = execute_with_retry(service.files().list(
-        q=query, pageSize=1, fields="files(id, md5Checksum)"))
+        q=query, pageSize=1, fields="files(id, md5Checksum, size)"))
+    files = results.get('files', [])
+    return files[0] if files else None
+
+def get_existing_folder(service, name, parent_id=None):
+    """Checks if a folder exists on Drive and returns its metadata."""
+    query = f"name = '{name}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+    if parent_id:
+        query += f" and '{parent_id}' in parents"
+    
+    results = execute_with_retry(service.files().list(
+        q=query, pageSize=1, fields="files(id)"))
     files = results.get('files', [])
     return files[0] if files else None
 
@@ -95,39 +112,57 @@ def upload_file(service, file_path, folder_id=None, delete_after=False, overwrit
     existing_file = get_existing_file(service, file_name, folder_id)
 
     if existing_file:
+        local_size = str(os.path.getsize(file_path))
+        remote_size = existing_file.get('size', '0')
         local_md5 = calculate_md5(file_path)
         remote_md5 = existing_file.get('md5Checksum')
 
-        if local_md5 == remote_md5:
-            print(f"File exists (identical): {file_name}. Skipping upload.")
+        if local_size == remote_size:
+            if local_md5 == remote_md5:
+                print(f"File exists (identical): {file_name}. Skipping upload.")
+                if delete_after:
+                     try:
+                        os.remove(file_path)
+                        print(f"Successfully deleted local file: {file_path}")
+                     except OSError as e:
+                        print(f"Error deleting file: {e}")
+                return
+            
+            print(f"File exists (same size, different content). Replacing {file_name}...")
+            media = MediaFileUpload(file_path, resumable=True)
+            file = execute_with_retry(service.files().update(fileId=existing_file.get('id'),
+                                          media_body=media))
+            print(f"Updated File ID: {file.get('id')}")
+            
             if delete_after:
-                 try:
+                try:
                     os.remove(file_path)
                     print(f"Successfully deleted local file: {file_path}")
-                 except OSError as e:
+                except OSError as e:
                     print(f"Error deleting file: {e}")
             return
-        
-        if not overwrite:
-            print(f"File exists (different content): {file_name}. Use --overwrite to update. Skipping.")
+        else:
+            base_name, ext = os.path.splitext(file_name)
+            new_file_name = f"{base_name}_{int(time.time())}{ext}"
+            print(f"File exists (different size). Renaming to {new_file_name}...")
+            
+            file_metadata = {'name': new_file_name}
+            if folder_id:
+                file_metadata['parents'] = [folder_id]
+            
+            media = MediaFileUpload(file_path, resumable=True)
+            file = execute_with_retry(service.files().create(body=file_metadata,
+                                            media_body=media,
+                                            fields='id'))
+            print(f"Uploaded renamed File ID: {file.get('id')}")
+            
+            if delete_after:
+                try:
+                    os.remove(file_path)
+                    print(f"Successfully deleted local file: {file_path}")
+                except OSError as e:
+                    print(f"Error deleting file: {e}")
             return
-        
-        # If overwrite is True, we delete the existing file and upload the new one (or update it).
-        # Updating content is cleaner than delete+create to preserve ID, but delete+create is simpler.
-        # Let's use update for better behavior (preserves ID).
-        print(f"File exists (different). Overwriting {file_name}...")
-        media = MediaFileUpload(file_path, resumable=True)
-        file = execute_with_retry(service.files().update(fileId=existing_file.get('id'),
-                                      media_body=media))
-        print(f"Updated File ID: {file.get('id')}")
-        
-        if delete_after:
-            try:
-                os.remove(file_path)
-                print(f"Successfully deleted local file: {file_path}")
-            except OSError as e:
-                print(f"Error deleting file: {e}")
-        return
 
     # Normal upload (new file)
     file_metadata = {'name': file_name}
@@ -168,7 +203,13 @@ def create_folder(service, name, parent_id=None):
 def upload_directory(service, path, parent_id=None, delete_after=False, overwrite=False):
     """Recursively uploads a directory to Google Drive."""
     folder_name = os.path.basename(path.rstrip(os.sep))
-    folder_id = create_folder(service, folder_name, parent_id)
+    
+    existing_folder = get_existing_folder(service, folder_name, parent_id)
+    if existing_folder:
+        folder_id = existing_folder.get('id')
+        print(f"Using existing folder: {folder_name} (ID: {folder_id})")
+    else:
+        folder_id = create_folder(service, folder_name, parent_id)
     
     for item in os.listdir(path):
         item_path = os.path.join(path, item)
